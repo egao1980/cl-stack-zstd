@@ -43,6 +43,12 @@
 (defcfun ("ZSTD_getErrorName" %zstd-get-error-name) :string
   (code :size))
 
+;; ZSTD_ErrorCode enum (zstd_errors.h; stable across 1.x).
+(defconstant +zstd-error-dst-size-too-small+ 70)
+
+(defcfun ("ZSTD_getErrorCode" %zstd-get-error-code) :int
+  (code :size))
+
 (defcfun ("ZSTD_versionString" %zstd-version-string) :string)
 
 ;;; --- streaming decode (DStream ≡ DCtx since v1.3) ---

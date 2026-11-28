@@ -1,6 +1,9 @@
 (in-package #:cl-stack-zstd)
 
 ;;; Gray binary input streams over Zstd streaming C API.
+;;; FIN / FOUT are Lisp octet vectors, pinned only for each ZSTD_*Stream
+;;; call (CPU-bound, never blocking): the source is read straight into FIN,
+;;; output is served from FOUT, and READ-SEQUENCE copies with REPLACE (#15).
 
 (defclass zstd-stream (trivial-gray-streams:fundamental-binary-input-stream)
   ((source :initarg :source :reader zstd-stream-source)
@@ -17,6 +20,8 @@
    (finished :initform nil :accessor %zs-finished)
    (closed :initform nil :accessor %zs-closed)))
 
+(defun %octets (n) (make-array n :element-type '(unsigned-byte 8)))
+
 (defclass zstd-decompressing-stream (zstd-stream) ())
 (defclass zstd-compressing-stream (zstd-stream)
   ((ending :initform nil :accessor %zcs-ending)))
@@ -30,8 +35,8 @@
     (%check-zstd (%zstd-init-dstream ctx))
     (let* ((fin-size (max 1024 (%zstd-dstream-in-size)))
            (fout-size (max 1024 (%zstd-dstream-out-size)))
-           (fin (foreign-alloc :uint8 :count fin-size))
-           (fout (foreign-alloc :uint8 :count fout-size)))
+           (fin (%octets fin-size))
+           (fout (%octets fout-size)))
       (make-instance 'zstd-decompressing-stream
                      :source source :ctx ctx
                      :fin fin :fout fout
@@ -46,8 +51,8 @@
     (%check-zstd (%zstd-init-cstream ctx level))
     (let* ((fin-size (max 1024 (%zstd-cstream-in-size)))
            (fout-size (max 1024 (%zstd-cstream-out-size)))
-           (fin (foreign-alloc :uint8 :count fin-size))
-           (fout (foreign-alloc :uint8 :count fout-size)))
+           (fin (%octets fin-size))
+           (fout (%octets fout-size)))
       (make-instance 'zstd-compressing-stream
                      :source source :ctx ctx
                      :fin fin :fout fout
@@ -57,9 +62,7 @@
   (unless (%zs-closed stream)
     (setf (%zs-closed stream) t)
     (ignore-errors (funcall free (%zs-ctx stream)))
-    (setf (%zs-ctx stream) (null-pointer))
-    (foreign-free (%zs-fin stream))
-    (foreign-free (%zs-fout stream)))
+    (setf (%zs-ctx stream) (null-pointer)))
   t)
 
 (defmethod close ((stream zstd-decompressing-stream) &key abort)
@@ -70,22 +73,28 @@
   (declare (ignore abort))
   (%zs-close stream #'%zstd-free-cstream))
 
+(defmacro with-pinned-buffers ((stream fin-ptr fout-ptr in out) &body body)
+  "Run BODY with STREAM's FIN and FOUT pinned (FIN-PTR, FOUT-PTR) and the
+   zstd in/out buffer structs IN, OUT. Pinned for one zstd call only."
+  `(with-pointer-to-vector-data (,fin-ptr (%zs-fin ,stream))
+     (with-pointer-to-vector-data (,fout-ptr (%zs-fout ,stream))
+       (with-foreign-objects ((,in '(:struct zstd-in-buffer))
+                              (,out '(:struct zstd-out-buffer)))
+         ,@body))))
+
 (defun %zs-serve-byte (stream)
   (when (< (%zs-fout-pos stream) (%zs-fout-avail stream))
-    (let ((b (mem-aref (%zs-fout stream) :uint8 (%zs-fout-pos stream))))
+    (let ((b (aref (the (simple-array (unsigned-byte 8) (*)) (%zs-fout stream)) (%zs-fout-pos stream))))
       (incf (%zs-fout-pos stream))
       b)))
 
 (defun %zs-refill-input (stream)
   (when (and (zerop (- (%zs-fin-avail stream) (%zs-fin-pos stream)))
              (not (%zs-source-eof stream)))
-    (let* ((lisp (make-array (%zs-fin-size stream) :element-type '(unsigned-byte 8)))
-           (n (read-sequence lisp (zstd-stream-source stream))))
+    (let ((n (read-sequence (%zs-fin stream) (zstd-stream-source stream))))
       (when (zerop n)
         (setf (%zs-source-eof stream) t)
         (return-from %zs-refill-input 0))
-      (dotimes (i n)
-        (setf (mem-aref (%zs-fin stream) :uint8 i) (aref lisp i)))
       (setf (%zs-fin-pos stream) 0
             (%zs-fin-avail stream) n)
       n)))
@@ -97,16 +106,15 @@
     (when (< (%zs-fout-pos stream) (%zs-fout-avail stream))
       (return t))
     (%zs-refill-input stream)
-    (with-foreign-objects ((in '(:struct zstd-in-buffer))
-                           (out '(:struct zstd-out-buffer)))
+    (with-pinned-buffers (stream fin-ptr fout-ptr in out)
       (let ((in-left (- (%zs-fin-avail stream) (%zs-fin-pos stream))))
         (setf (foreign-slot-value in '(:struct zstd-in-buffer) 'src)
               (if (plusp in-left)
-                  (inc-pointer (%zs-fin stream) (%zs-fin-pos stream))
+                  (inc-pointer fin-ptr (%zs-fin-pos stream))
                   (null-pointer))
               (foreign-slot-value in '(:struct zstd-in-buffer) 'size) in-left
               (foreign-slot-value in '(:struct zstd-in-buffer) 'pos) 0
-              (foreign-slot-value out '(:struct zstd-out-buffer) 'dst) (%zs-fout stream)
+              (foreign-slot-value out '(:struct zstd-out-buffer) 'dst) fout-ptr
               (foreign-slot-value out '(:struct zstd-out-buffer) 'size) (%zs-fout-size stream)
               (foreign-slot-value out '(:struct zstd-out-buffer) 'pos) 0)
         (let ((code (%check-zstd (%zstd-decompress-stream (%zs-ctx stream) out in))))
@@ -137,17 +145,16 @@
         (%zs-refill-input stream)
         (when (%zs-source-eof stream)
           (setf (%zcs-ending stream) t))))
-    (with-foreign-objects ((in '(:struct zstd-in-buffer))
-                           (out '(:struct zstd-out-buffer)))
+    (with-pinned-buffers (stream fin-ptr fout-ptr in out)
       (let ((in-left (- (%zs-fin-avail stream) (%zs-fin-pos stream)))
             (end-op (if (%zcs-ending stream) :end :continue)))
         (setf (foreign-slot-value in '(:struct zstd-in-buffer) 'src)
               (if (plusp in-left)
-                  (inc-pointer (%zs-fin stream) (%zs-fin-pos stream))
+                  (inc-pointer fin-ptr (%zs-fin-pos stream))
                   (null-pointer))
               (foreign-slot-value in '(:struct zstd-in-buffer) 'size) in-left
               (foreign-slot-value in '(:struct zstd-in-buffer) 'pos) 0
-              (foreign-slot-value out '(:struct zstd-out-buffer) 'dst) (%zs-fout stream)
+              (foreign-slot-value out '(:struct zstd-out-buffer) 'dst) fout-ptr
               (foreign-slot-value out '(:struct zstd-out-buffer) 'size) (%zs-fout-size stream)
               (foreign-slot-value out '(:struct zstd-out-buffer) 'pos) 0)
         (let ((code (%check-zstd
@@ -173,14 +180,18 @@
              (or (%zs-serve-byte stream) :eof))))
 
 (defun %zs-read-sequence (stream seq start end pump)
+  "Fill SEQ[START, END) from FOUT, one REPLACE per decoded block."
   (let ((i start))
     (loop while (< i end)
-          do (let ((b (or (%zs-serve-byte stream)
-                          (progn (funcall pump stream)
-                                 (%zs-serve-byte stream)))))
-               (unless b (return i))
-               (setf (aref seq i) b)
-               (incf i)))
+          do (when (>= (%zs-fout-pos stream) (%zs-fout-avail stream))
+               (funcall pump stream)
+               (when (>= (%zs-fout-pos stream) (%zs-fout-avail stream))
+                 (return)))
+             (let* ((pos (%zs-fout-pos stream))
+                    (n (min (- end i) (- (%zs-fout-avail stream) pos))))
+               (replace seq (%zs-fout stream) :start1 i :end1 (+ i n) :start2 pos)
+               (incf i n)
+               (incf (%zs-fout-pos stream) n)))
     i))
 
 (defmethod trivial-gray-streams:stream-read-sequence
