@@ -27,14 +27,6 @@
   "OCTETS when it holds exactly N octets, else its first N (one bulk copy)."
   (if (= n (length octets)) octets (subseq octets 0 n)))
 
-(defun %foreign-octets (pointer n)
-  "A fresh octet vector holding the N octets at POINTER: one memcpy into it."
-  (let ((v (make-array n :element-type '(unsigned-byte 8))))
-    (when (plusp n)
-      (with-pointer-to-vector-data (dst v)
-        (foreign-funcall "memcpy" :pointer dst :pointer pointer :size n :pointer)))
-    v))
-
 (defun compress (octets &key (level 3))
   "Compress OCTETS with Zstd. LEVEL typically 1..22 (default 3). Returns octet vector.
    Compresses into a foreign buffer of the compress bound, then copies only
@@ -46,7 +38,7 @@
          (bound (%zstd-compress-bound in-len)))
     (with-foreign-object (out :uint8 (max bound 1))
       (with-pointer-to-vector-data (in-ptr in)
-        (%foreign-octets out (%check-zstd (%zstd-compress out bound in-ptr in-len level)))))))
+        (stack-buffer:foreign-to-vector out (%check-zstd (%zstd-compress out bound in-ptr in-len level)))))))
 
 (defun decompress (octets &key max-decompressed-size)
   "Decompress Zstd OCTETS. When frame content size is unknown, grows up to
