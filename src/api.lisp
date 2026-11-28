@@ -23,18 +23,30 @@
     ((vector (unsigned-byte 8))
      (make-array (length octets) :element-type '(unsigned-byte 8) :initial-contents octets))))
 
+(defun %shrink (octets n)
+  "OCTETS when it holds exactly N octets, else its first N (one bulk copy)."
+  (if (= n (length octets)) octets (subseq octets 0 n)))
+
+(defun %foreign-octets (pointer n)
+  "A fresh octet vector holding the N octets at POINTER: one memcpy into it."
+  (let ((v (make-array n :element-type '(unsigned-byte 8))))
+    (when (plusp n)
+      (with-pointer-to-vector-data (dst v)
+        (foreign-funcall "memcpy" :pointer dst :pointer pointer :size n :pointer)))
+    v))
+
 (defun compress (octets &key (level 3))
-  "Compress OCTETS with Zstd. LEVEL typically 1..22 (default 3). Returns octet vector."
+  "Compress OCTETS with Zstd. LEVEL typically 1..22 (default 3). Returns octet vector.
+   Compresses into a foreign buffer of the compress bound, then copies only
+   the output with one memcpy: a Lisp bound-sized buffer would cons the
+   whole bound for a small result (#15)."
   (check-type level (integer -131072 22))
   (let* ((in (%octet-vector octets))
          (in-len (length in))
          (bound (%zstd-compress-bound in-len)))
-    (with-foreign-object (out :uint8 bound)
+    (with-foreign-object (out :uint8 (max bound 1))
       (with-pointer-to-vector-data (in-ptr in)
-        (let ((n (%check-zstd (%zstd-compress out bound in-ptr in-len level))))
-          (let ((result (make-array n :element-type '(unsigned-byte 8))))
-            (loop for i below n do (setf (aref result i) (mem-aref out :uint8 i)))
-            result))))))
+        (%foreign-octets out (%check-zstd (%zstd-compress out bound in-ptr in-len level)))))))
 
 (defun decompress (octets &key max-decompressed-size)
   "Decompress Zstd OCTETS. When frame content size is unknown, grows up to
@@ -49,26 +61,29 @@
            (error 'zstd-error :message "ZSTD_getFrameContentSize: not a valid frame"))
           ((and (/= frame-size +zstd-contentsize-unknown+)
                 (<= frame-size max-cap))
-           (let ((cap frame-size))
-             (with-foreign-object (out :uint8 (max cap 1))
-               (let ((n (%check-zstd (%zstd-decompress out (max cap 1) in-ptr in-len))))
-                 (let ((result (make-array n :element-type '(unsigned-byte 8))))
-                   (loop for i below n do (setf (aref result i) (mem-aref out :uint8 i)))
-                   result)))))
+           ;; Known size: decompress into the result itself (no copy at all).
+           (let* ((cap (max frame-size 1))
+                  (out (make-array cap :element-type '(unsigned-byte 8))))
+             (with-pointer-to-vector-data (out-ptr out)
+               (%shrink out (%check-zstd (%zstd-decompress out-ptr cap in-ptr in-len))))))
           (t
            (let ((cap (min max-cap (max 1024 (* 8 in-len)))))
+             ;; Unknown size, or a known size above MAX-CAP: grow to MAX-CAP.
              (loop
-               (when (> cap max-cap)
-                 (error 'zstd-error
-                        :message (format nil "decompressed size exceeds ~D bytes" max-cap)))
-               (with-foreign-object (out :uint8 cap)
-                 (let ((code (%zstd-decompress out cap in-ptr in-len)))
-                   (if (plusp (%zstd-is-error code))
-                       (let ((name (%zstd-get-error-name code)))
-                         (if (search "dstSize_tooSmall" name :test #'char-equal)
-                             (setf cap (min max-cap (* 2 cap)))
-                             (error 'zstd-error :message name)))
-                       (let ((result (make-array code :element-type '(unsigned-byte 8))))
-                         (loop for i below code
-                               do (setf (aref result i) (mem-aref out :uint8 i)))
-                         (return result)))))))))))))
+               (let* ((out (make-array cap :element-type '(unsigned-byte 8)))
+                      (code (with-pointer-to-vector-data (out-ptr out)
+                              (%zstd-decompress out-ptr cap in-ptr in-len))))
+                 (if (plusp (%zstd-is-error code))
+                     (let ((name (%zstd-get-error-name code)))
+                       ;; By code: the NAME is "Destination buffer is too small",
+                       ;; so matching "dstSize_tooSmall" never grew the buffer.
+                       (cond ((/= (%zstd-get-error-code code) +zstd-error-dst-size-too-small+)
+                              (error 'zstd-error :message name))
+                             ;; Already at the cap: it does not fit. (CAP never
+                             ;; exceeds MAX-CAP, so the old (> cap max-cap) test
+                             ;; never fired and this looped forever.)
+                             ((>= cap max-cap)
+                              (error 'zstd-error
+                                     :message (format nil "decompressed size exceeds ~D bytes" max-cap)))
+                             (t (setf cap (min max-cap (* 2 cap))))))
+                     (return (%shrink out code))))))))))))

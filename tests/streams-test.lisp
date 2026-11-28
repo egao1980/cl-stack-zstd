@@ -31,3 +31,20 @@
     (with-open-stream (src (make-octet-input-stream enc))
       (with-open-stream (in (make-decompressing-stream src))
         (ok (equalp raw (%read-all in 1024)))))))
+
+(deftest stream-read-sequence-odd-chunks
+  "Bulk REPLACE from FOUT: chunk sizes that straddle zstd block boundaries,
+   READ-BYTE mixed with READ-SEQUENCE, and START/END offsets."
+  (let* ((n 300007)
+         (raw (let ((v (make-array n :element-type '(unsigned-byte 8))))
+                (dotimes (i n v) (setf (aref v i) (mod (* i 31) 256)))))
+         (enc (compress raw)))
+    (dolist (chunk '(1 7 4096 131073))
+      (with-open-stream (in (make-decompressing-stream (make-octet-input-stream enc)))
+        (ok (equalp raw (%read-all in chunk)) (format nil "chunk ~D" chunk))))
+    (with-open-stream (in (make-decompressing-stream (make-octet-input-stream enc)))
+      (let ((buf (make-array 20 :element-type '(unsigned-byte 8) :initial-element 0)))
+        (ok (= (aref raw 0) (read-byte in)))
+        (ok (= 15 (read-sequence buf in :start 5 :end 15)))
+        (ok (equalp (subseq raw 1 11) (subseq buf 5 15)))
+        (ok (every #'zerop (subseq buf 0 5)) "START respected")))))
