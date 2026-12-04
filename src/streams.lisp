@@ -91,7 +91,10 @@
 (defun %zs-refill-input (stream)
   (when (and (zerop (- (%zs-fin-avail stream) (%zs-fin-pos stream)))
              (not (%zs-source-eof stream)))
-    (let ((n (read-sequence (%zs-fin stream) (zstd-stream-source stream))))
+    ;; What the source has ready, not a full buffer: a flushed block must
+    ;; decode before the sender sends the next (http-protocol#47).
+    (let ((n (compression-protocol:stream-read-available
+              (zstd-stream-source stream) (%zs-fin stream))))
       (when (zerop n)
         (setf (%zs-source-eof stream) t)
         (return-from %zs-refill-input 0))
@@ -99,12 +102,23 @@
             (%zs-fin-avail stream) n)
       n)))
 
-(defun %zds-pump (stream)
+(defun %zs-input-ready-p (stream)
+  "True when input is buffered or the source has some without waiting."
+  (or (< (%zs-fin-pos stream) (%zs-fin-avail stream))
+      (and (not (%zs-source-eof stream))
+           (compression-protocol:octets-ready-p (zstd-stream-source stream)))))
+
+(defun %zds-pump (stream &optional (wait t))
+  "Produce more decompressed output into fout. With WAIT false, decode only
+   input that is there without waiting and return NIL when it runs out
+   before any output."
   (when (%zs-finished stream)
     (return-from %zds-pump t))
   (loop
     (when (< (%zs-fout-pos stream) (%zs-fout-avail stream))
       (return t))
+    (unless (or wait (%zs-input-ready-p stream))
+      (return nil))
     (%zs-refill-input stream)
     (with-pinned-buffers (stream fin-ptr fout-ptr in out)
       (let ((in-left (- (%zs-fin-avail stream) (%zs-fin-pos stream))))
@@ -201,3 +215,35 @@
 (defmethod trivial-gray-streams:stream-read-sequence
     ((stream zstd-compressing-stream) seq start end &key)
   (%zs-read-sequence stream seq start end #'%zcs-pump))
+
+;;; Streaming: LISTEN and STREAM-READ-AVAILABLE return what the input that is
+;;; already there decodes to, so each flushed block reaches the reader before
+;;; the sender sends the next (http-protocol#47).
+
+(defun %zs-output-ready-p (stream)
+  (< (%zs-fout-pos stream) (%zs-fout-avail stream)))
+
+(defmethod trivial-gray-streams:stream-listen ((stream zstd-decompressing-stream))
+  (and (not (%zs-closed stream))
+       (or (%zs-output-ready-p stream)
+           (and (%zds-pump stream nil)
+                (%zs-output-ready-p stream)))))
+
+(defmethod compression-protocol:stream-read-available
+    ((stream zstd-decompressing-stream) buffer)
+  (let ((end (length buffer))
+        (i 0))
+    (when (plusp end)
+      ;; Wait for the first block only.
+      (unless (%zs-output-ready-p stream)
+        (%zds-pump stream))
+      (loop while (< i end)
+            do (unless (%zs-output-ready-p stream)
+                 (unless (and (%zds-pump stream nil) (%zs-output-ready-p stream))
+                   (return)))
+               (let* ((pos (%zs-fout-pos stream))
+                      (n (min (- end i) (- (%zs-fout-avail stream) pos))))
+                 (replace buffer (%zs-fout stream) :start1 i :end1 (+ i n) :start2 pos)
+                 (incf i n)
+                 (incf (%zs-fout-pos stream) n))))
+    i))

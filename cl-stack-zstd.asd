@@ -1,10 +1,10 @@
 (defsystem "cl-stack-zstd"
-  :version "1.5.7.4"
+  :version "1.5.7.5"
   :description "Zstandard native overlays + thin CFFI for cl-stack Content-Encoding"
   :author "egao1980"
   :license "MIT"
   :defsystem-depends-on ("asdf-native")
-  :depends-on ("cffi" (:version "buffer-protocol" "0.1.0") "trivial-gray-streams" "compression-protocol")
+  :depends-on ("cffi" (:version "buffer-protocol" "0.1.0") "trivial-gray-streams" (:version "compression-protocol" "0.6.0"))
   :serial t
   :pathname "src"
   :components ((:file "package")
@@ -19,12 +19,13 @@
   :properties (:cl-repo (:provides ("cl-stack-zstd"))))
 
 (defsystem "cl-stack-zstd/tests"
-  :depends-on ("cl-stack-zstd" "rove")
+  :depends-on ("cl-stack-zstd" "compression-protocol/testing" "rove")
   :pathname "tests"
   :serial t
   :components ((:file "package")
                (:file "api-test")
                (:file "streams-test")
+               (:file "streaming-test")
                (:file "protocol-test"))
   :perform (test-op (o c)
              (unless (symbol-call :rove :run c)
