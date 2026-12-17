@@ -1,7 +1,7 @@
 (in-package #:cl-stack-zstd)
 
 (defun %protocol-octets (data)
-  (compression-protocol::%ensure-octets data))
+  (compression-protocol:ensure-octets data))
 
 (defun %as-compression-error (algorithm condition)
   (error 'compression-protocol:compression-error
