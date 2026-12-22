@@ -20,6 +20,7 @@ methods for `:zstd`. HTTP `Content-Encoding: zstd` is
 | linux | amd64 | `ubuntu-latest` |
 | linux | arm64 | `ubuntu-24.04-arm` |
 | darwin | arm64 | `macos-latest` |
+| darwin | amd64 | `macos-latest`, x86_64 cross build (`TARGET_ARCH=amd64`): Intel Macs, Rosetta Lisps |
 | windows | amd64 | `windows-latest` |
 
 ## Consumer
@@ -38,5 +39,6 @@ Smoke (linux/amd64): `scripts/smoke-clean-container.sh` (no `LD_LIBRARY_PATH`).
 
 ```bash
 ./scripts/build-zstd.sh          # ZSTD_VERSION=1.5.7 by default
+TARGET_ARCH=amd64 ./scripts/build-zstd.sh   # macOS: x86_64 build on an arm64 Mac
 # → lib/<os>-<arch>/libzstd*
 ```
