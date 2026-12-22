@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Build shared libzstd into lib/<os>-<arch>/.
 # Usage: ./scripts/build-zstd.sh
-# Env: ZSTD_VERSION (default 1.5.7), DEST_DIR (optional override)
+# Env: ZSTD_VERSION (default 1.5.7), DEST_DIR (optional override),
+#      TARGET_ARCH (amd64|arm64, default: host; macOS cross-builds either way)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -20,6 +21,13 @@ case "$uname_m" in
   aarch64|arm64) arch=arm64 ;;
   *) echo "unsupported arch: $uname_m" >&2; exit 1 ;;
 esac
+cmake_arch=()
+if [[ -n "${TARGET_ARCH:-}" && "$TARGET_ARCH" != "$arch" ]]; then
+  [[ "$TARGET_ARCH" == amd64 || "$TARGET_ARCH" == arm64 ]] || { echo "TARGET_ARCH must be amd64 or arm64" >&2; exit 1; }
+  [[ "$os" == "darwin" ]] || { echo "TARGET_ARCH=$TARGET_ARCH: cross build only on macOS" >&2; exit 1; }
+  arch="$TARGET_ARCH"
+  case "$arch" in amd64) cmake_arch=(-DCMAKE_OSX_ARCHITECTURES=x86_64) ;; arm64) cmake_arch=(-DCMAKE_OSX_ARCHITECTURES=arm64) ;; esac
+fi
 
 OUT="${DEST_DIR:-$ROOT/lib/${os}-${arch}}"
 BUILD="$ROOT/build/zstd-${ZSTD_VERSION}-${os}-${arch}"
@@ -49,7 +57,8 @@ cmake -S "$CMAKE_SRC" -B "$BUILD/build" \
   -DZSTD_BUILD_STATIC=OFF \
   -DZSTD_BUILD_PROGRAMS=OFF \
   -DZSTD_BUILD_TESTS=OFF \
-  -DBUILD_SHARED_LIBS=ON
+  -DBUILD_SHARED_LIBS=ON \
+  ${cmake_arch[@]+"${cmake_arch[@]}"}
 cmake --build "$BUILD/build" -j"$JOBS"
 cmake --install "$BUILD/build"
 

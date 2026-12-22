@@ -1,5 +1,5 @@
 (defsystem "cl-stack-zstd"
-  :version "1.5.7.6"
+  :version "1.5.7.7"
   :description "Zstandard native overlays + thin CFFI for cl-stack Content-Encoding"
   :author "Nikolai Matiushev"
   :license "MIT"

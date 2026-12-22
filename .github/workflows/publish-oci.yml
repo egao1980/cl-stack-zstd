@@ -68,6 +68,11 @@ jobs:
           - os: darwin
             arch: arm64
             runner: macos-latest
+          # Intel Macs and Rosetta Lisps (#20): x86_64 cross build on the same
+          # arm64 runners (TARGET_ARCH below).
+          - os: darwin
+            arch: amd64
+            runner: macos-latest
           - os: windows
             arch: amd64
             runner: windows-latest
@@ -94,6 +99,7 @@ jobs:
         if: matrix.os != 'windows'
         env:
           ZSTD_VERSION: ${{ needs.resolve-version.outputs.upstream }}
+          TARGET_ARCH: ${{ matrix.arch }}
         run: |
           chmod +x scripts/build-zstd.sh
           ./scripts/build-zstd.sh
